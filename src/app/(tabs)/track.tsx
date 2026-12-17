@@ -64,8 +64,13 @@ export default function TrackScreen() {
     isGpsWaiting,
     currentSpeedKmh,
     elapsedSeconds,
+    movingSeconds,
     pitStopElapsedSeconds,
     distanceMeters,
+    isAutoPaused,
+    longitudinalG,
+    isBraking,
+    traceCount,
     currentCoords,
     gpsAccuracy,
     consecutiveGoodFixes,
@@ -80,6 +85,7 @@ export default function TrackScreen() {
     pauseTracking,
     resumeTracking,
     setCurrentPitStopTag,
+    exportTraceCsv,
     permissionGranted,
     requestPermissions,
   } = useTracking();
@@ -123,26 +129,6 @@ export default function TrackScreen() {
   // Pulsing animation for the recording indicator
   const [recPulseAnim] = useState(() => new Animated.Value(1));
 
-  // Dynamic longitudinal G-force calculation based on speed delta
-  // useRef initial value must be a stable constant — seed via lazy useState so Date.now() runs once at mount.
-  const [_prevSpeedSeed] = useState<{ speed: number; time: number }>(() => ({
-    speed: currentSpeedKmh,
-    time: Date.now(),
-  }));
-  const prevSpeedRef = React.useRef(_prevSpeedSeed);
-  const [longitudinalG, setLongitudinalG] = useState(0);
-
-  useEffect(() => {
-    const now = Date.now();
-    const dt = (now - prevSpeedRef.current.time) / 1000;
-    if (dt >= 0.2) {
-      const dv = (currentSpeedKmh - prevSpeedRef.current.speed) / 3.6; // m/s
-      const g = dv / dt / 9.80665;
-      setLongitudinalG(isTracking ? Math.max(-1.2, Math.min(1.2, g)) : 0);
-      prevSpeedRef.current = { speed: currentSpeedKmh, time: now };
-    }
-  }, [currentSpeedKmh, isTracking]);
-
   useEffect(() => {
     let pulseLoop: Animated.CompositeAnimation | null = null;
     if (isTracking) {
@@ -176,22 +162,19 @@ export default function TrackScreen() {
     return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
   };
 
-  // Average speed in km/h with 1 decimal place
+  // Average speed (moving) in km/h with 1 decimal place — matches stored recap totals
   const avgSpeed =
-    isTracking && elapsedSeconds > 0 && distanceMeters > 0
-      ? ((distanceMeters / elapsedSeconds) * 3.6).toFixed(1)
+    isTracking && movingSeconds > 0 && distanceMeters > 0
+      ? ((distanceMeters / movingSeconds) * 3.6).toFixed(1)
       : '0.0';
 
-  // Derived state: Auto-paused when recording but vehicle is stationary
-  const isAutoPaused = isTracking && currentSpeedKmh < 1.0;
-
-  // Derived state: GPS Lock acquiring (consecutive fixes < 3 or accuracy > 25m)
+  // Derived state: GPS Lock acquiring (no 3-fix gate; requires 1 good fix <= 25m)
   const isGpsAcquiring =
     isGpsWaiting ||
     currentCoords === null ||
     gpsAccuracy === null ||
     gpsAccuracy > 25 ||
-    consecutiveGoodFixes < 3;
+    consecutiveGoodFixes < 1;
 
   const proceedWithTracking = async () => {
     try {
@@ -361,7 +344,7 @@ export default function TrackScreen() {
               hitSlop={8}
             >
               <Icon name="car" size={14} color={Colors.accent.cyan} weight="duotone" />
-              <Text style={styles.vehicleText} numberOfLines={1}>
+              <Text style={styles.vehicleText} numberOfLines={1} ellipsizeMode="tail">
                 {primaryVehicle
                   ? `${primaryVehicle.year} ${primaryVehicle.make} ${primaryVehicle.model}${
                       primaryVehicle.nickname ? ` · ${primaryVehicle.nickname}` : ''
@@ -411,6 +394,7 @@ export default function TrackScreen() {
               speedKmh={isTracking ? currentSpeedKmh : 0}
               maxSpeedKmh={260}
               longitudinalG={longitudinalG}
+              isBraking={isBraking}
               tripDistanceKm={isTracking ? distanceMeters / 1000 : 0}
               gpsStatus={isGpsAcquiring ? 'acquiring' : 'locked'}
               vehiclePhotoUrl={primaryVehicle?.photo_url}
@@ -541,6 +525,8 @@ export default function TrackScreen() {
           visible={diagnosticsModalVisible}
           onClose={() => setDiagnosticsModalVisible(false)}
           data={diagnostics}
+          onExportTrace={exportTraceCsv}
+          traceCount={traceCount}
         />
       </View>
     </ScreenContainer>
@@ -673,6 +659,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+    gap: Spacing[2],
     minHeight: 28,
   },
   vehicleChip: {
@@ -680,16 +667,19 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 6,
     flex: 1,
+    minWidth: 0,
   },
   vehicleText: {
     fontFamily: FontFamily.body,
     color: Colors.text.secondary,
     fontSize: 12,
+    flexShrink: 1,
   },
   statusChipsRow: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
+    flexShrink: 0,
   },
   autoPauseChip: {
     backgroundColor: Colors.tint.warning,

@@ -2,119 +2,151 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert';
 import { SpeedPipeline, type RawGpsFix } from '../utils/speedPipeline.ts';
 
-describe('Speed & Distance Pipeline', () => {
-  it('requires 3 consecutive good fixes before displaying speed (shows dash / null)', () => {
+describe('Speed & Distance Pipeline + Trace Replays', () => {
+  it('shows speed immediately on the first good fix (no 3-fix gate)', () => {
     const pipeline = new SpeedPipeline();
 
-    // Fix 1: accurate fix (accuracy 8m), Doppler speed 10 m/s (~36 km/h)
     const fix1: RawGpsFix = {
       latitude: -1.2921,
       longitude: 36.8219,
-      speed: 10,
+      speed: 10, // 36 km/h
       accuracy: 8,
       timestamp: 1000,
     };
     const out1 = pipeline.processFix(fix1);
-    assert.strictEqual(out1.displaySpeedKmh, null, 'Fix 1 must not display speed yet');
-    assert.strictEqual(out1.quality, 'acquiring');
+    assert.strictEqual(out1.displaySpeedKmh, 36);
+    assert.strictEqual(out1.quality, 'good');
     assert.strictEqual(out1.consecutiveGoodFixes, 1);
+  });
 
-    // Fix 2: accurate fix (accuracy 9m), Doppler speed 10 m/s
-    const fix2: RawGpsFix = {
-      latitude: -1.2923,
-      longitude: 36.8221,
-      speed: 10,
-      accuracy: 9,
+  it('falls back to distance/dt when coords.speed is null or negative on good fixes', () => {
+    const pipeline = new SpeedPipeline();
+
+    pipeline.processFix({
+      latitude: -1.2920,
+      longitude: 36.8219,
+      speed: null,
+      accuracy: 8,
+      timestamp: 1000,
+    });
+
+    // ~22.2 m south in 1 second -> ~22.2 m/s (~80 km/h)
+    const out2 = pipeline.processFix({
+      latitude: -1.2922,
+      longitude: 36.8219,
+      speed: -1,
+      accuracy: 8,
       timestamp: 2000,
-    };
-    const out2 = pipeline.processFix(fix2);
-    assert.strictEqual(out2.displaySpeedKmh, null, 'Fix 2 must not display speed yet');
-    assert.strictEqual(out2.consecutiveGoodFixes, 2);
+    });
 
-    // Fix 3: 3rd consecutive good fix
-    const fix3: RawGpsFix = {
-      latitude: -1.2925,
-      longitude: 36.8223,
-      speed: 10,
-      accuracy: 9,
-      timestamp: 3000,
-    };
-    const out3 = pipeline.processFix(fix3);
-    assert.notStrictEqual(out3.displaySpeedKmh, null, 'Fix 3 must unlock speed');
-    assert.strictEqual(out3.consecutiveGoodFixes, 3);
-    assert.strictEqual(out3.quality, 'good');
-    assert.ok(out3.displaySpeedKmh! >= 30, 'Speed must be approximately 36 km/h');
+    assert.ok(out2.displaySpeedKmh !== null && out2.displaySpeedKmh >= 40, 'Should compute fallback speed from displacement');
+    assert.ok(out2.totalDistanceMeters > 15);
   });
 
-  it('keeps stationary phone clamped at 0 km/h and distance at 0.00m despite sensor noise and wandering', () => {
+  it('trace replay: steady cruising at 80 km/h never triggers auto-pause', () => {
     const pipeline = new SpeedPipeline();
-
-    // Baseline stationary coordinates with GPS coordinate jitter and phantom noise speed
-    const baseLat = -1.2921;
-    const baseLng = 36.8219;
-
-    // Simulate 10 stationary fixes on a parked phone:
-    // Speed fluctuates around 0.3 - 1.6 m/s (~1 - 5.7 km/h), position wanders 2 - 8 meters
-    for (let i = 0; i < 10; i++) {
-      const fix: RawGpsFix = {
-        latitude: baseLat + (Math.sin(i) * 0.00004), // ~4 meters displacement jitter
-        longitude: baseLng + (Math.cos(i) * 0.00004),
-        speed: 0.5 + (i % 3) * 0.3, // 0.5 to 1.1 m/s (< 2.0 m/s clamp)
-        accuracy: 12 + (i % 4), // 12-15m accuracy
-        timestamp: 1000 + i * 1000,
-      };
-
-      const out = pipeline.processFix(fix, 0.001); // Still accelerometer variance = 0.001
-      if (out.displaySpeedKmh !== null) {
-        assert.strictEqual(out.displaySpeedKmh, 0, `Stationary fix ${i} must show 0 km/h`);
-      }
-      assert.strictEqual(out.isStationary, true, `Fix ${i} must be flagged stationary`);
-      assert.strictEqual(out.totalDistanceMeters, 0, `Distance must remain 0.00m while parked`);
-    }
-  });
-
-  it('tracks a real drive accurately: accelerations, sustained speed, and distance accumulation', () => {
-    const pipeline = new SpeedPipeline();
-    const startTime = 10000;
-
-    // Drive segment: accelerating from 10 m/s (36 km/h) to 25 m/s (90 km/h)
-    // Moving roughly south along meridian: ~0.00022 deg lat per 25 meters
     let lat = -1.2920;
-    const lng = 36.8219;
+    const stepLat = 22.22 / 111_139; // ~22.22 m/s = 80 km/h
 
-    let lastOut = null;
-    for (let i = 0; i < 10; i++) {
-      lat -= 0.00022; // ~24.5 meters per second
-      const fix: RawGpsFix = {
+    for (let i = 0; i < 60; i++) {
+      lat -= stepLat;
+      const out = pipeline.processFix({
         latitude: lat,
-        longitude: lng,
-        speed: 25.0, // 25 m/s = 90 km/h
-        accuracy: 8, // excellent accuracy
-        timestamp: startTime + i * 1000,
-      };
-      // Active driving accelerometer variance: ~0.04
-      lastOut = pipeline.processFix(fix, 0.04);
+        longitude: 36.8219,
+        speed: 22.22,
+        accuracy: 7,
+        timestamp: 1000 + i * 1000,
+      });
+      assert.strictEqual(out.isAutoPaused, false, `Cruising fix ${i} must never auto-pause`);
+      assert.ok(out.displaySpeedKmh !== null && out.displaySpeedKmh >= 78 && out.displaySpeedKmh <= 82);
     }
-
-    assert.ok(lastOut !== null);
-    assert.strictEqual(lastOut!.quality, 'good');
-    assert.strictEqual(lastOut!.isStationary, false);
-    // 90 km/h
-    assert.ok(lastOut!.displaySpeedKmh! >= 85 && lastOut!.displaySpeedKmh! <= 92);
-    // 7 moves of ~24.5m after acquisition lock = ~171m
-    assert.ok(lastOut!.totalDistanceMeters > 150 && lastOut!.totalDistanceMeters < 200);
-    assert.ok(lastOut!.topSpeedKmh >= 85);
+    assert.ok(pipeline.getStatus().movingTimeSeconds >= 58);
   });
 
-  it('handles tunnel loss and weak GPS without corrupting metrics or jumping', () => {
+  it('trace replay: stop and go enters auto-pause after 15s and resumes immediately > 3 m/s', () => {
     const pipeline = new SpeedPipeline();
+    let lat = -1.2920;
 
-    // 1. Establish good lock
-    for (let i = 0; i < 3; i++) {
-      pipeline.processFix({
-        latitude: -1.2920 - i * 0.0002,
+    // 5s moving at 10 m/s
+    for (let i = 0; i < 5; i++) {
+      lat -= 10 / 111_139;
+      const out = pipeline.processFix({
+        latitude: lat,
         longitude: 36.8219,
-        speed: 20,
+        speed: 10,
+        accuracy: 8,
+        timestamp: 1000 + i * 1000,
+      });
+      assert.strictEqual(out.isAutoPaused, false);
+    }
+
+    // 22s stopped at 0.2 m/s with < 3m jitter (allows EMA decay + 15s window)
+    for (let i = 5; i < 27; i++) {
+      const out = pipeline.processFix({
+        latitude: lat + Math.sin(i) * 0.00001,
+        longitude: 36.8219,
+        speed: 0.2,
+        accuracy: 8,
+        timestamp: 1000 + i * 1000,
+      });
+      if (i < 20) {
+        assert.strictEqual(out.isAutoPaused, false, `Must not auto-pause before 15s (t=${i})`);
+      }
+      if (i === 26) {
+        assert.strictEqual(out.isAutoPaused, true, 'Must enter auto-pause after 15s continuous stop');
+      }
+    }
+
+    // Accelerate immediately > 3 m/s (e.g. 5 m/s)
+    lat -= 5 / 111_139;
+    const resumeOut = pipeline.processFix({
+      latitude: lat,
+      longitude: 36.8219,
+      speed: 5.0,
+      accuracy: 8,
+      timestamp: 23_000,
+    });
+    assert.strictEqual(resumeOut.isAutoPaused, false, 'Must exit auto-pause immediately when speed > 3 m/s');
+  });
+
+  it('trace replay: red light (< 15s stop) never triggers auto-pause', () => {
+    const pipeline = new SpeedPipeline();
+    let lat = -1.2920;
+
+    for (let i = 0; i < 5; i++) {
+      lat -= 12 / 111_139;
+      pipeline.processFix({
+        latitude: lat,
+        longitude: 36.8219,
+        speed: 12,
+        accuracy: 8,
+        timestamp: 1000 + i * 1000,
+      });
+    }
+
+    // 10s red light (< 15s threshold)
+    for (let i = 5; i < 15; i++) {
+      const out = pipeline.processFix({
+        latitude: lat,
+        longitude: 36.8219,
+        speed: 0,
+        accuracy: 8,
+        timestamp: 1000 + i * 1000,
+      });
+      assert.strictEqual(out.isAutoPaused, false);
+    }
+  });
+
+  it('trace replay: tunnel dropout holds last speed for <= 2s, then shows dash, without jump', () => {
+    const pipeline = new SpeedPipeline();
+    let lat = -1.2920;
+
+    for (let i = 0; i < 3; i++) {
+      lat -= 20 / 111_139;
+      pipeline.processFix({
+        latitude: lat,
+        longitude: 36.8219,
+        speed: 20, // 72 km/h
         accuracy: 8,
         timestamp: 1000 + i * 1000,
       });
@@ -122,44 +154,68 @@ describe('Speed & Distance Pipeline', () => {
 
     const distBeforeTunnel = pipeline.getStatus().totalDistanceMeters;
 
-    // 2. Enter tunnel: accuracy degrades to 65m, fix coordinates jump wildly
-    const tunnelFix: RawGpsFix = {
-      latitude: -1.3500, // 6km jump!
+    // 1.5s into tunnel: weak fix -> should still hold ~72 km/h
+    const holdOut = pipeline.processFix({
+      latitude: -1.3500,
       longitude: 36.9000,
       speed: 35,
-      accuracy: 65, // > 25m threshold
-      timestamp: 4000,
-    };
+      accuracy: 65,
+      timestamp: 4500,
+    });
+    assert.strictEqual(holdOut.quality, 'weak');
+    assert.ok(holdOut.displaySpeedKmh !== null && holdOut.displaySpeedKmh >= 65, 'Must hold last good speed up to 2s');
+    assert.strictEqual(holdOut.totalDistanceMeters, distBeforeTunnel);
 
-    const tunnelOut = pipeline.processFix(tunnelFix);
-    assert.strictEqual(tunnelOut.quality, 'weak');
-    assert.strictEqual(tunnelOut.displaySpeedKmh, null, 'In tunnel / weak GPS, speed should display dash');
-    assert.strictEqual(tunnelOut.consecutiveGoodFixes, 0, 'Consecutive count must reset');
-    assert.strictEqual(tunnelOut.totalDistanceMeters, distBeforeTunnel, 'Distance must NOT accumulate wild tunnel jump');
+    // 3.5s into tunnel (> 2s): weak fix -> must show dash (null)
+    const dashOut = pipeline.processFix({
+      latitude: -1.3500,
+      longitude: 36.9000,
+      speed: 35,
+      accuracy: 65,
+      timestamp: 6500,
+    });
+    assert.strictEqual(dashOut.displaySpeedKmh, null, 'Must show dash after > 2s of weak fixes');
+    assert.strictEqual(dashOut.totalDistanceMeters, distBeforeTunnel);
   });
 
-  it('rejects a poor first fix (> 25m accuracy)', () => {
+  it('trace replay: weak first fix shows dash and 0 distance', () => {
     const pipeline = new SpeedPipeline();
 
-    const poorFix: RawGpsFix = {
+    const out = pipeline.processFix({
       latitude: -1.2921,
       longitude: 36.8219,
       speed: 15,
-      accuracy: 42, // weak GPS
+      accuracy: 42,
       timestamp: 1000,
-    };
+    });
 
-    const out = pipeline.processFix(poorFix);
     assert.strictEqual(out.displaySpeedKmh, null);
     assert.strictEqual(out.quality, 'weak');
     assert.strictEqual(out.consecutiveGoodFixes, 0);
     assert.strictEqual(out.totalDistanceMeters, 0);
   });
 
-  it('resets all metrics back to idle when reset() is called on ending drive', () => {
+  it('trace replay: parked jitter keeps speed 0 and distance 0', () => {
     const pipeline = new SpeedPipeline();
+    const baseLat = -1.2921;
+    const baseLng = 36.8219;
 
-    // Run active drive
+    for (let i = 0; i < 20; i++) {
+      const out = pipeline.processFix({
+        latitude: baseLat + Math.sin(i) * 0.00002, // ~2m jitter
+        longitude: baseLng + Math.cos(i) * 0.00002,
+        speed: 0,
+        accuracy: 10,
+        timestamp: 1000 + i * 1000,
+      });
+      assert.strictEqual(out.displaySpeedKmh, 0, `Parked fix ${i} must show 0 km/h`);
+      assert.strictEqual(out.totalDistanceMeters, 0, 'Parked jitter must accumulate 0m distance');
+    }
+    assert.strictEqual(pipeline.getStatus().isAutoPaused, true);
+  });
+
+  it('resets all metrics back to idle when reset() is called', () => {
+    const pipeline = new SpeedPipeline();
     for (let i = 0; i < 5; i++) {
       pipeline.processFix({
         latitude: -1.2920 - i * 0.0002,
@@ -169,16 +225,13 @@ describe('Speed & Distance Pipeline', () => {
         timestamp: 1000 + i * 1000,
       });
     }
-
     assert.ok(pipeline.getStatus().totalDistanceMeters > 0);
-    assert.ok(pipeline.getStatus().topSpeedKmh > 0);
-
-    // Call reset
     pipeline.reset();
-
     const status = pipeline.getStatus();
     assert.strictEqual(status.consecutiveGoodFixes, 0);
     assert.strictEqual(status.totalDistanceMeters, 0);
     assert.strictEqual(status.topSpeedKmh, 0);
+    assert.strictEqual(status.movingTimeSeconds, 0);
+    assert.strictEqual(status.isAutoPaused, false);
   });
 });

@@ -51,11 +51,14 @@ export interface SpeedBucket {
 export interface TripMetrics {
   distanceMeters: number;
   durationSeconds: number;       // wall-clock (start → end, includes pit stops)
-  movingTimeSeconds: number;     // wall-clock minus pit stop total
+  movingTimeSeconds: number;     // sum of intervals where speed > 1.5 m/s (excludes pit stops)
   topSpeedKmh: number;
-  avgSpeedKmh: number;           // calculated against movingTimeSeconds
+  avgSpeedKmh: number;           // distance / movingTimeSeconds
+  overallAvgSpeedKmh: number;    // distance / durationSeconds (wall time)
   pitStopCount: number;
   pitStopTotalSeconds: number;
+  peakAccelG?: number;
+  peakBrakeG?: number;
   speedBuckets: SpeedBucket[];
   lineStringWkt: string | null;
   routePoints: RoutePoint[];     // downsampled + filtered
@@ -279,8 +282,10 @@ export interface PitStopInterval {
  *
  * Pit stop intervals are used to:
  *  - Exclude in-stop samples from distance/speed calculations
- *  - Derive movingTimeSeconds = durationSeconds - Σ(pit stop durations)
+ *  - Derive movingTimeSeconds = sum of intervals where speed > 1.5 m/s (never > wall time)
  */
+export const MOVING_TIME_SPEED_THRESHOLD_MS = 1.5;
+
 export function computeTripMetrics(
   samples: GpsSample[],
   startTime: number,
@@ -292,8 +297,8 @@ export function computeTripMetrics(
   const pitStopTotalSeconds = Math.round(
     pitStopIntervals.reduce((sum, p) => sum + (p.endMs - p.startMs) / 1000, 0),
   );
-  const movingTimeSeconds = Math.max(1, durationSeconds - pitStopTotalSeconds);
   const pitStopCount = pitStopIntervals.length;
+  const maxPossibleMovingSeconds = Math.max(0, durationSeconds - pitStopTotalSeconds);
 
   /** True if sample timestamp falls inside any pit stop window */
   const isDuringPitStop = (ts: number): boolean =>
@@ -306,9 +311,10 @@ export function computeTripMetrics(
     return {
       distanceMeters: 0,
       durationSeconds,
-      movingTimeSeconds,
+      movingTimeSeconds: 0,
       topSpeedKmh: 0,
       avgSpeedKmh: 0,
+      overallAvgSpeedKmh: 0,
       pitStopCount,
       pitStopTotalSeconds,
       speedBuckets: [],
@@ -319,6 +325,7 @@ export function computeTripMetrics(
 
   let totalDistance = 0;
   let topSpeedMs = 0;
+  let movingTimeMs = 0;
 
   for (let i = 0; i < filtered.length; i++) {
     const s = filtered[i];
@@ -329,12 +336,22 @@ export function computeTripMetrics(
       const d = calculateDistanceMeters(prev.latitude, prev.longitude, s.latitude, s.longitude);
       // Secondary guard: skip GPS teleport jumps (> 150 m at any point)
       if (d < 150) totalDistance += d;
+
+      const dtMs = s.timestamp - prev.timestamp;
+      if (dtMs > 0 && s.speed > MOVING_TIME_SPEED_THRESHOLD_MS) {
+        movingTimeMs += dtMs;
+      }
     }
   }
 
-  const avgSpeedMs = totalDistance > 0 ? totalDistance / movingTimeSeconds : 0;
+  const rawMovingSeconds = Math.round(movingTimeMs / 1000);
+  const movingTimeSeconds = Math.min(maxPossibleMovingSeconds, Math.max(0, rawMovingSeconds));
+
+  const avgSpeedMs = totalDistance > 0 && movingTimeSeconds > 0 ? totalDistance / movingTimeSeconds : 0;
+  const overallAvgSpeedMs = totalDistance > 0 ? totalDistance / durationSeconds : 0;
   const topSpeedKmh = Number(msToKmh(topSpeedMs).toFixed(1));
   const avgSpeedKmh = Number(msToKmh(avgSpeedMs).toFixed(1));
+  const overallAvgSpeedKmh = Number(msToKmh(overallAvgSpeedMs).toFixed(1));
 
   const buckets = [
     { label: '0–60 km/h',   min: 0,   max: 60,       count: 0 },
@@ -366,6 +383,7 @@ export function computeTripMetrics(
     movingTimeSeconds,
     topSpeedKmh,
     avgSpeedKmh,
+    overallAvgSpeedKmh,
     pitStopCount,
     pitStopTotalSeconds,
     speedBuckets,

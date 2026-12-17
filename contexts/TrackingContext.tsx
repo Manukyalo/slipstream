@@ -21,7 +21,9 @@ import React, {
 import { Alert, Platform } from 'react-native';
 import * as Location from 'expo-location';
 import * as TaskManager from 'expo-task-manager';
-import { Accelerometer } from 'expo-sensors';
+import { DeviceMotion } from 'expo-sensors';
+import { File, Paths } from 'expo-file-system';
+import * as Sharing from 'expo-sharing';
 import { saveTrip } from '@/services/trips';
 import { enqueueOrExec, generateClientId } from '@/services/offlineQueue';
 import { useAuth } from '@/contexts/AuthContext';
@@ -31,6 +33,8 @@ import {
   type GpsQuality,
   type RawGpsFix,
 } from '@/utils/speedPipeline';
+import { GForceProcessor } from '@/utils/gForce';
+import { serializeTraceToCsv, type TraceEntry } from '@/utils/traceLogger';
 import type { GpsDiagnosticsData } from '@/components/tracking/GpsDiagnosticsModal';
 import {
   type GpsSample,
@@ -107,8 +111,13 @@ export interface TrackingContextValue {
   displaySpeedString: string;
   topSpeedKmh: number;
   elapsedSeconds: number;
+  movingSeconds: number;
   pitStopElapsedSeconds: number;
   distanceMeters: number;
+  isAutoPaused: boolean;
+  longitudinalG: number;
+  isBraking: boolean;
+  traceCount: number;
   samples: GpsSample[];
   routeGeoJson: FeatureCollection<LineString>;
   currentCoords: [number, number] | null;
@@ -129,6 +138,7 @@ export interface TrackingContextValue {
   pauseTracking: (tag?: PitStopTag) => Promise<void>;
   resumeTracking: () => Promise<void>;
   setCurrentPitStopTag: (tag: PitStopTag) => Promise<void>;
+  exportTraceCsv: () => Promise<void>;
 }
 
 const TrackingContext = createContext<TrackingContextValue | null>(null);
@@ -148,8 +158,13 @@ export const TrackingProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [displaySpeedString, setDisplaySpeedString] = useState('—');
   const [topSpeedKmh, setTopSpeedKmh] = useState(0);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  const [movingSeconds, setMovingSeconds] = useState(0);
   const [pitStopElapsedSeconds, setPitStopElapsedSeconds] = useState(0);
   const [distanceMeters, setDistanceMeters] = useState(0);
+  const [isAutoPaused, setIsAutoPaused] = useState(false);
+  const [longitudinalG, setLongitudinalG] = useState(0);
+  const [isBraking, setIsBraking] = useState(false);
+  const [traceCount, setTraceCount] = useState(0);
   const [samples, setSamples] = useState<GpsSample[]>([]);
   const [currentCoords, setCurrentCoords] = useState<[number, number] | null>(null);
   const [gpsAccuracy, setGpsAccuracy] = useState<number | null>(null);
@@ -165,19 +180,33 @@ export const TrackingProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   // Diagnostics state
   const [diagnostics, setDiagnostics] = useState<GpsDiagnosticsData>({
     rawSpeedMs: 0,
+    filteredSpeedKmh: 0,
     accuracy: null,
+    bearing: null,
     fixAgeMs: null,
     provider: 'GPS / Fused',
     ttffSeconds: null,
     consecutiveGoodFixes: 0,
+    autoPaused: false,
+    autoPauseReason: 'Idle',
+    gRawProjected: null,
+    gFiltered: 0,
+    gBraking: false,
   });
 
-  // Pipeline instance
+  // Pipeline & sensor instances
   const pipelineRef = useRef<SpeedPipeline>(new SpeedPipeline());
-
-  // Accelerometer monitoring for stationary clamping
-  const accelSamplesRef = useRef<number[]>([]);
-  const accelVarianceRef = useRef<number>(0.05);
+  const gForceRef = useRef<GForceProcessor>(new GForceProcessor());
+  const traceEntriesRef = useRef<TraceEntry[]>([]);
+  const latestSpeedKmhRef = useRef<number | null>(null);
+  const latestHeadingRef = useRef<number | null>(null);
+  const isAutoPausedRef = useRef<boolean>(false);
+  const peakGRef = useRef<{ accel: number; brake: number }>({ accel: 0, brake: 0 });
+  const gDiagRef = useRef<{ raw: number | null; filtered: number; braking: boolean }>({
+    raw: null,
+    filtered: 0,
+    braking: false,
+  });
 
   // Timing refs
   const mountTimeRef = useRef<number>(Date.now());
@@ -202,32 +231,37 @@ export const TrackingProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const isSaving = phase === 'saving';
   const isGpsWaiting = phase === 'gps-wait';
 
-  // ── Accelerometer Listener for Stationary Verification ──────────────────────
+  // ── DeviceMotion Linear Acceleration Listener for Longitudinal G-Force ───────
   useEffect(() => {
     let sub: { remove: () => void } | null = null;
     try {
-      Accelerometer.setUpdateInterval(250);
-      sub = Accelerometer.addListener(({ x, y, z }) => {
-        const mag = Math.sqrt(x * x + y * y + z * z);
-        accelSamplesRef.current.push(mag);
-        if (accelSamplesRef.current.length > 12) {
-          accelSamplesRef.current.shift();
-        }
-        if (accelSamplesRef.current.length >= 6) {
-          const mean = accelSamplesRef.current.reduce((a, b) => a + b, 0) / accelSamplesRef.current.length;
-          const variance =
-            accelSamplesRef.current.reduce((sum, val) => sum + (val - mean) ** 2, 0) /
-            accelSamplesRef.current.length;
-          accelVarianceRef.current = variance;
-        }
+      DeviceMotion.setUpdateInterval(50);
+      sub = DeviceMotion.addListener((motion) => {
+        const accel = motion.acceleration ?? null;
+        const result = gForceRef.current.process({
+          acceleration: accel ? { x: accel.x, y: accel.y, z: accel.z } : null,
+          timestampMs: Date.now(),
+          speedKmh: latestSpeedKmhRef.current,
+          isRecording: phase === 'recording',
+          isPaused: isAutoPausedRef.current,
+          gpsHeadingDeg: latestHeadingRef.current,
+        });
+        peakGRef.current = { accel: result.peakAccelG, brake: result.peakBrakeG };
+        gDiagRef.current = {
+          raw: result.rawProjectedG,
+          filtered: result.longitudinalG,
+          braking: result.isBraking,
+        };
+        setLongitudinalG(result.longitudinalG);
+        setIsBraking(result.isBraking);
       });
     } catch {
-      // Sensibly ignore if accelerometer not supported
+      // Ignore if DeviceMotion is unavailable
     }
     return () => {
       sub?.remove();
     };
-  }, []);
+  }, [phase]);
 
   // ── Process incoming fix through SpeedPipeline ─────────────────────────────
   const handleIncomingLocation = useCallback((loc: Location.LocationObject) => {
@@ -248,36 +282,51 @@ export const TrackingProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       console.log(`[TrackingContext] Time to First Fix (TTFF): ${ttff.toFixed(2)}s, accuracy: ${rawFix.accuracy}m`);
     }
 
-    // Process through mathematical pipeline with accelerometer variance
-    const output = pipelineRef.current.processFix(rawFix, accelVarianceRef.current);
+    const output = pipelineRef.current.processFix(rawFix);
+    const validHeading =
+      rawFix.heading !== null && rawFix.heading !== undefined && rawFix.heading >= 0
+        ? rawFix.heading
+        : null;
 
     // Update coordinates & heading
     setCurrentCoords([rawFix.longitude, rawFix.latitude]);
-    if (rawFix.heading !== null && rawFix.heading !== undefined && rawFix.heading >= 0) {
-      setHeading(rawFix.heading);
+    if (validHeading !== null) {
+      setHeading(validHeading);
+      latestHeadingRef.current = validHeading;
     }
 
     setGpsAccuracy(output.accuracy);
     setGpsQuality(output.quality);
     setConsecutiveGoodFixes(output.consecutiveGoodFixes);
+    setIsAutoPaused(output.isAutoPaused);
+    isAutoPausedRef.current = output.isAutoPaused;
 
     // Speed display
     if (output.displaySpeedKmh === null) {
       setDisplaySpeedString('—');
       setCurrentSpeedKmh(0);
+      latestSpeedKmhRef.current = null;
     } else {
       setDisplaySpeedString(String(output.displaySpeedKmh));
       setCurrentSpeedKmh(output.displaySpeedKmh);
+      latestSpeedKmhRef.current = output.filteredSpeedKmh;
     }
 
     // Update diagnostics
     setDiagnostics({
       rawSpeedMs: Math.max(0, loc.coords.speed ?? 0),
+      filteredSpeedKmh: output.filteredSpeedKmh,
       accuracy: output.accuracy,
+      bearing: validHeading,
       fixAgeMs: now - loc.timestamp,
       provider: loc.mocked ? 'Mock GPS' : 'GPS / Fused',
       ttffSeconds: ttffSecondsRef.current,
       consecutiveGoodFixes: output.consecutiveGoodFixes,
+      autoPaused: output.isAutoPaused,
+      autoPauseReason: output.autoPauseReason,
+      gRawProjected: gDiagRef.current.raw,
+      gFiltered: gDiagRef.current.filtered,
+      gBraking: gDiagRef.current.braking,
     });
 
     const sample: GpsSample = {
@@ -289,20 +338,43 @@ export const TrackingProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     };
     lastSampleRef.current = sample;
 
-    // Check GPS wait lock during start
-    if (phase === 'gps-wait' && output.consecutiveGoodFixes >= 3) {
+    if (phase !== 'idle' && phase !== 'saving') {
+      const traceState =
+        phase === 'gps-wait'
+          ? 'acquiring'
+          : phase === 'pit-stopped'
+          ? 'pit-stopped'
+          : output.isAutoPaused
+          ? 'auto-paused'
+          : 'recording';
+      traceEntriesRef.current.push({
+        timestamp: rawFix.timestamp,
+        lat: rawFix.latitude,
+        lng: rawFix.longitude,
+        speed: rawFix.speed,
+        accuracy: rawFix.accuracy,
+        bearing: validHeading,
+        filteredSpeed: output.filteredSpeedMs,
+        state: traceState,
+      });
+      setTraceCount(traceEntriesRef.current.length);
+    }
+
+    // Unlock gps-wait on first good fix (no 3-fix gate)
+    if (phase === 'gps-wait' && output.consecutiveGoodFixes >= 1) {
       setStartCoords([rawFix.longitude, rawFix.latitude]);
       setPhase('recording');
       startTimeRef.current = now;
       startMovingTimer();
     }
 
-    // If currently recording: accumulate distance and record samples
+    // Keep recording fixes during auto-pause; movingTime & distance are classified cleanly
     if (phase === 'recording') {
       if (output.displaySpeedKmh !== null && output.displaySpeedKmh > 0) {
         setTopSpeedKmh(output.topSpeedKmh);
       }
       setDistanceMeters(output.totalDistanceMeters);
+      setMovingSeconds(output.movingTimeSeconds);
       setSamples((prev) => [...prev, sample]);
       globalSamplesBuffer.push(sample);
     }
@@ -421,9 +493,8 @@ export const TrackingProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     stopMovingTimer();
     movingStartRef.current = Date.now();
     movingTimerRef.current = setInterval(() => {
-      if (movingStartRef.current !== null) {
-        const segmentMs = Date.now() - movingStartRef.current;
-        setElapsedSeconds(Math.floor((accumulatedMovingMs.current + segmentMs) / 1000));
+      if (startTimeRef.current !== null) {
+        setElapsedSeconds(Math.max(0, Math.floor((Date.now() - startTimeRef.current) / 1000)));
       }
     }, 1000);
   }
@@ -460,6 +531,9 @@ export const TrackingProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
     // Reset pipeline & metrics
     pipelineRef.current.reset();
+    gForceRef.current.reset();
+    traceEntriesRef.current = [];
+    peakGRef.current = { accel: 0, brake: 0 };
     globalSamplesBuffer = [];
     setSamples([]);
     setCurrentSpeedKmh(0);
@@ -467,6 +541,12 @@ export const TrackingProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     setTopSpeedKmh(0);
     setDistanceMeters(0);
     setElapsedSeconds(0);
+    setMovingSeconds(0);
+    setIsAutoPaused(false);
+    isAutoPausedRef.current = false;
+    setLongitudinalG(0);
+    setIsBraking(false);
+    setTraceCount(0);
     setStartCoords(null);
     setPitStops([]);
     pitStopsRef.current = [];
@@ -479,8 +559,8 @@ export const TrackingProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     const now = Date.now();
     startTimeRef.current = now;
 
-    // Check if we already have 3 consecutive good fixes
-    if (consecutiveGoodFixes >= 3 && currentCoords) {
+    // Check if we already have a good fix
+    if (consecutiveGoodFixes >= 1 && currentCoords) {
       setStartCoords([currentCoords[0], currentCoords[1]]);
       setPhase('recording');
       startMovingTimer();
@@ -651,17 +731,25 @@ export const TrackingProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     metrics.startCoords = startCoords;
     metrics.endCoords = endLoc ? [endLoc.longitude, endLoc.latitude] : null;
     metrics.pitStops = allPitStops;
+    metrics.peakAccelG = peakGRef.current.accel;
+    metrics.peakBrakeG = peakGRef.current.brake;
     metrics.clientId = currentTripKeyRef.current ?? undefined;
     metrics.vehicleId = activeVehicleIdRef.current ?? activeVehicleId ?? primaryVehicle?.id ?? null;
 
     // ── COMPLETE STATE RESET ON STOP (Requirement C) ──
     pipelineRef.current.reset();
+    gForceRef.current.reset();
     setCurrentSpeedKmh(0);
     setDisplaySpeedString('—');
     setTopSpeedKmh(0);
     setElapsedSeconds(0);
+    setMovingSeconds(0);
     setPitStopElapsedSeconds(0);
     setDistanceMeters(0);
+    setIsAutoPaused(false);
+    isAutoPausedRef.current = false;
+    setLongitudinalG(0);
+    setIsBraking(false);
     setSamples([]);
     globalSamplesBuffer = [];
     setStartCoords(null);
@@ -672,6 +760,31 @@ export const TrackingProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     setPhase('idle');
 
     return metrics;
+  };
+
+  const exportTraceCsv = async (): Promise<void> => {
+    const entries = traceEntriesRef.current;
+    if (entries.length === 0) {
+      Alert.alert('No Trace Recorded', 'Start a drive first to record GPS telemetry trace entries.');
+      return;
+    }
+    try {
+      const csv = serializeTraceToCsv(entries);
+      const file = new File(Paths.cache, `slipstream-trace-${Date.now()}.csv`);
+      file.write(csv);
+      const canShare = await Sharing.isAvailableAsync();
+      if (!canShare) {
+        Alert.alert('Sharing Unavailable', `Trace saved to ${file.uri}`);
+        return;
+      }
+      await Sharing.shareAsync(file.uri, {
+        mimeType: 'text/csv',
+        dialogTitle: 'Export Drive Trace (CSV)',
+      });
+    } catch (err) {
+      console.warn('[TrackingContext] Trace export error:', err);
+      Alert.alert('Export Failed', 'Could not export drive trace CSV.');
+    }
   };
 
   // Route GeoJSON: empty when idle / not recording
@@ -691,8 +804,13 @@ export const TrackingProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         displaySpeedString,
         topSpeedKmh,
         elapsedSeconds,
+        movingSeconds,
         pitStopElapsedSeconds,
         distanceMeters,
+        isAutoPaused,
+        longitudinalG,
+        isBraking,
+        traceCount,
         samples,
         routeGeoJson,
         currentCoords,
@@ -712,6 +830,7 @@ export const TrackingProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         pauseTracking,
         resumeTracking,
         setCurrentPitStopTag,
+        exportTraceCsv,
       }}
     >
       {children}

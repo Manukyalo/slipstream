@@ -211,28 +211,24 @@ export function TripSummarySheet({
             </View>
 
             {/* Snapshot Status Badge */}
-            <View style={styles.snapshotBadge}>
-              {snapshotState === 'capturing' && (
-                <View style={styles.badgeRow}>
-                  <ActivityIndicator size="small" color={Colors.accent.cyan} />
-                  <Text style={styles.snapshotBadgeText}>Capturing route snapshot...</Text>
-                </View>
-              )}
-              {snapshotState === 'uploaded' && (
-                <View style={styles.badgeRow}>
-                  <Icon name="check-circle" size={14} color={Colors.semantic.success} weight="fill" />
-                  <Text style={[styles.snapshotBadgeText, { color: Colors.semantic.success }]}>
-                    Route snapshot saved
-                  </Text>
-                </View>
-              )}
-              {snapshotState === 'failed' && (
-                <View style={styles.badgeRow}>
-                  <Icon name="warning" size={14} color={Colors.text.tertiary} />
-                  <Text style={styles.snapshotBadgeText}>Live map rendered</Text>
-                </View>
-              )}
-            </View>
+            {(snapshotState === 'capturing' || snapshotState === 'uploaded') && (
+              <View style={styles.snapshotBadge}>
+                {snapshotState === 'capturing' && (
+                  <View style={styles.badgeRow}>
+                    <ActivityIndicator size="small" color={Colors.accent.cyan} />
+                    <Text style={styles.snapshotBadgeText}>Capturing route snapshot...</Text>
+                  </View>
+                )}
+                {snapshotState === 'uploaded' && (
+                  <View style={styles.badgeRow}>
+                    <Icon name="check-circle" size={14} color={Colors.semantic.success} weight="fill" />
+                    <Text style={[styles.snapshotBadgeText, { color: Colors.semantic.success }]}>
+                      Route snapshot saved
+                    </Text>
+                  </View>
+                )}
+              </View>
+            )}
           </View>
 
           {/* Vehicle info card */}
@@ -282,7 +278,7 @@ export function TripSummarySheet({
                 </Text>
               </View>
               <Text style={styles.metricSub}>
-                Wall: {formatDuration(metrics.durationSeconds)}
+                Wall: {formatDuration(metrics.durationSeconds)} · Avg: {metrics.overallAvgSpeedKmh.toFixed(1)} km/h
               </Text>
             </View>
 
@@ -290,7 +286,7 @@ export function TripSummarySheet({
             <View style={styles.metricCard}>
               <View style={styles.metricHeader}>
                 <Icon name="gauge" size={16} color={Colors.semantic.success} weight="duotone" />
-                <Text style={styles.metricLabel}>AVG SPEED</Text>
+                <Text style={styles.metricLabel}>AVG (MOVING)</Text>
               </View>
               <View style={styles.metricValueRow}>
                 <Text style={styles.metricNumber} tabular>{metrics.avgSpeedKmh.toFixed(1)}</Text>

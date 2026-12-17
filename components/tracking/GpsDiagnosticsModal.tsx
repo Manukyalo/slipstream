@@ -25,23 +25,34 @@ import { Button } from '@/components/ui/Button';
 
 export interface GpsDiagnosticsData {
   rawSpeedMs: number;
+  filteredSpeedKmh: number;
   accuracy: number | null;
+  bearing: number | null;
   fixAgeMs: number | null;
   provider: string;
   ttffSeconds: number | null;
   consecutiveGoodFixes: number;
+  autoPaused: boolean;
+  autoPauseReason: string;
+  gRawProjected: number | null;
+  gFiltered: number;
+  gBraking: boolean;
 }
 
 interface GpsDiagnosticsModalProps {
   visible: boolean;
   onClose: () => void;
   data: GpsDiagnosticsData;
+  onExportTrace?: () => void;
+  traceCount?: number;
 }
 
 export function GpsDiagnosticsModal({
   visible,
   onClose,
   data,
+  onExportTrace,
+  traceCount = 0,
 }: GpsDiagnosticsModalProps) {
   const rawKmh = (data.rawSpeedMs * 3.6).toFixed(1);
 
@@ -77,9 +88,43 @@ export function GpsDiagnosticsModal({
             </View>
 
             <View style={styles.diagRow}>
-              <Text variant="label" color={Colors.text.tertiary}>Accuracy Radius</Text>
+              <Text variant="label" color={Colors.text.tertiary}>Filtered Speed</Text>
               <Text variant="body" color={Colors.text.primary} tabular style={styles.value}>
-                {data.accuracy !== null ? `${Math.round(data.accuracy)} m` : 'Unknown'}
+                {data.filteredSpeedKmh.toFixed(1)} km/h
+              </Text>
+            </View>
+
+            <View style={styles.diagRow}>
+              <Text variant="label" color={Colors.text.tertiary}>Accuracy / Bearing</Text>
+              <Text variant="body" color={Colors.text.primary} tabular style={styles.value}>
+                {data.accuracy !== null ? `${Math.round(data.accuracy)} m` : 'Unknown'} ·{' '}
+                {data.bearing !== null ? `${Math.round(data.bearing)}°` : '—'}
+              </Text>
+            </View>
+
+            <View style={styles.diagRow}>
+              <Text variant="label" color={Colors.text.tertiary}>Auto-Pause State</Text>
+              <Text
+                variant="body"
+                color={data.autoPaused ? Colors.semantic.warning : Colors.semantic.success}
+                style={styles.value}
+              >
+                {data.autoPaused ? 'PAUSED' : 'ACTIVE'}
+              </Text>
+            </View>
+
+            <View style={styles.diagRow}>
+              <Text variant="label" color={Colors.text.tertiary}>Transition Reason</Text>
+              <Text variant="body" color={Colors.text.secondary} style={styles.value} numberOfLines={2}>
+                {data.autoPauseReason}
+              </Text>
+            </View>
+
+            <View style={styles.diagRow}>
+              <Text variant="label" color={Colors.text.tertiary}>G Source (Raw / Filt)</Text>
+              <Text variant="body" color={Colors.text.primary} tabular style={styles.value}>
+                {data.gRawProjected !== null ? `${data.gRawProjected.toFixed(2)}G` : '—'} /{' '}
+                {data.gFiltered.toFixed(2)}G{data.gBraking ? ' [BRAKE]' : ''}
               </Text>
             </View>
 
@@ -112,6 +157,11 @@ export function GpsDiagnosticsModal({
             </View>
           </View>
 
+          {onExportTrace && (
+            <Button variant="primary" onPress={onExportTrace} style={styles.closeBtn}>
+              Export trace (CSV){traceCount > 0 ? ` (${traceCount})` : ''}
+            </Button>
+          )}
           <Button variant="secondary" onPress={onClose} style={styles.closeBtn}>
             Close Diagnostics
           </Button>

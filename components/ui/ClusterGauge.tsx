@@ -45,7 +45,8 @@ export interface ClusterGaugeProps {
   mode?: ClusterGaugeMode;
   speedKmh?: number;
   maxSpeedKmh?: number;
-  longitudinalG?: number; // e.g. -1.0 to +1.0
+  longitudinalG?: number; // e.g. -1.2 to +1.2
+  isBraking?: boolean;    // true only when decel < -0.15 G for >= 300 ms
   tripDistanceKm?: number;
   gpsStatus?: 'locked' | 'acquiring' | 'none';
   vehiclePhotoUrl?: string | null;
@@ -136,6 +137,7 @@ export function ClusterGauge({
   speedKmh = 0,
   maxSpeedKmh,
   longitudinalG = 0,
+  isBraking = false,
   tripDistanceKm,
   gpsStatus = 'locked',
   vehiclePhotoUrl,
@@ -411,7 +413,7 @@ export function ClusterGauge({
         <Text
           variant="metricL"
           color={
-            !hasData || Math.abs(clampedG) < 0.05
+            !hasData || Math.abs(clampedG) < 0.05 || (clampedG < 0 && !isBraking)
               ? Colors.text.tertiary
               : clampedG > 0
               ? (isSport ? theme.segMid : Colors.accent.cyan)
@@ -420,12 +422,18 @@ export function ClusterGauge({
           tabular
           style={styles.gNumeral}
         >
-          {!hasData || Math.abs(clampedG) < 0.05
+          {!hasData || Math.abs(clampedG) < 0.05 || (clampedG < 0 && !isBraking)
             ? '—'
             : `${clampedG > 0 ? '+' : ''}${clampedG.toFixed(2)}G`}
         </Text>
         <Text variant="overline" color={Colors.text.tertiary} style={styles.gUnit}>
-          {clampedG > 0 ? 'ACCEL' : clampedG < -0.05 ? 'BRAKE' : 'G-FORCE'}
+          {!hasData
+            ? 'G-FORCE'
+            : clampedG > 0.05
+            ? 'ACCEL'
+            : isBraking
+            ? 'BRAKE'
+            : 'G-FORCE'}
         </Text>
       </View>
 
