@@ -48,10 +48,18 @@ export interface SpeedBucket {
   durationSeconds: number;
 }
 
+export interface DetectedStop {
+  startMs: number;
+  endMs: number;
+  lat: number;
+  lng: number;
+  durationSeconds: number;
+}
+
 export interface TripMetrics {
   distanceMeters: number;
-  durationSeconds: number;       // wall-clock (start → end, includes pit stops)
-  movingTimeSeconds: number;     // sum of intervals where speed > 1.5 m/s (excludes pit stops)
+  durationSeconds: number;       // wall-clock (start → end, includes all stops)
+  movingTimeSeconds: number;     // sum of moving intervals (excludes manual pit stops & >60s stops <3km/h)
   topSpeedKmh: number;
   avgSpeedKmh: number;           // distance / movingTimeSeconds
   overallAvgSpeedKmh: number;    // distance / durationSeconds (wall time)
@@ -65,6 +73,13 @@ export interface TripMetrics {
   startCoords?: [number, number] | null; // [lng, lat]
   endCoords?: [number, number] | null;   // [lng, lat]
   pitStops?: PitStopRecord[];
+  detectedStops?: DetectedStop[];
+  startedAt?: string;
+  startPlace?: string | null;
+  endPlace?: string | null;
+  startExactPlace?: string | null;
+  endExactPlace?: string | null;
+  routeChain?: string[];
   clientId?: string;
   vehicleId?: string | null;
   tripId?: string;
@@ -285,6 +300,56 @@ export interface PitStopInterval {
  *  - Derive movingTimeSeconds = sum of intervals where speed > 1.5 m/s (never > wall time)
  */
 export const MOVING_TIME_SPEED_THRESHOLD_MS = 1.5;
+export const DETECTED_STOP_SPEED_THRESHOLD_MS = 3 / 3.6; // 3 km/h = 0.8333 m/s
+export const DETECTED_STOP_MIN_DURATION_MS = 60_000;      // > 60 seconds
+
+/**
+ * Detect stops where speed stays < 3 km/h for > 60s.
+ * Keeps the stop point as a waypoint while excluding its duration from moving time.
+ */
+export function detectStationaryStops(samples: GpsSample[]): DetectedStop[] {
+  if (samples.length < 2) return [];
+  const stops: DetectedStop[] = [];
+  let stopStartIdx: number | null = null;
+
+  for (let i = 0; i < samples.length; i++) {
+    const isSlow = samples[i].speed < DETECTED_STOP_SPEED_THRESHOLD_MS;
+    if (isSlow) {
+      if (stopStartIdx === null) stopStartIdx = i;
+    } else if (stopStartIdx !== null) {
+      const startSample = samples[stopStartIdx];
+      const endSample = samples[i - 1];
+      const durMs = endSample.timestamp - startSample.timestamp;
+      if (durMs > DETECTED_STOP_MIN_DURATION_MS) {
+        stops.push({
+          startMs: startSample.timestamp,
+          endMs: endSample.timestamp,
+          lat: startSample.latitude,
+          lng: startSample.longitude,
+          durationSeconds: Math.round(durMs / 1000),
+        });
+      }
+      stopStartIdx = null;
+    }
+  }
+
+  if (stopStartIdx !== null) {
+    const startSample = samples[stopStartIdx];
+    const endSample = samples[samples.length - 1];
+    const durMs = endSample.timestamp - startSample.timestamp;
+    if (durMs > DETECTED_STOP_MIN_DURATION_MS) {
+      stops.push({
+        startMs: startSample.timestamp,
+        endMs: endSample.timestamp,
+        lat: startSample.latitude,
+        lng: startSample.longitude,
+        durationSeconds: Math.round(durMs / 1000),
+      });
+    }
+  }
+
+  return stops;
+}
 
 export function computeTripMetrics(
   samples: GpsSample[],
@@ -305,6 +370,9 @@ export function computeTripMetrics(
     pitStopIntervals.some((p) => ts >= p.startMs && ts <= p.endMs);
 
   const filtered = filterNoisySamples(samples).filter((s) => !isDuringPitStop(s.timestamp));
+  const detectedStops = detectStationaryStops(filtered);
+  const isDuringDetectedStop = (ts: number): boolean =>
+    detectedStops.some((st) => ts >= st.startMs && ts <= st.endMs);
 
   if (filtered.length === 0) {
     const downsampled = douglasPeucker(filterNoisySamples(samples));
@@ -338,7 +406,7 @@ export function computeTripMetrics(
       if (d < 150) totalDistance += d;
 
       const dtMs = s.timestamp - prev.timestamp;
-      if (dtMs > 0 && s.speed > MOVING_TIME_SPEED_THRESHOLD_MS) {
+      if (dtMs > 0 && s.speed > MOVING_TIME_SPEED_THRESHOLD_MS && !isDuringDetectedStop(s.timestamp)) {
         movingTimeMs += dtMs;
       }
     }
@@ -386,6 +454,8 @@ export function computeTripMetrics(
     overallAvgSpeedKmh,
     pitStopCount,
     pitStopTotalSeconds,
+    detectedStops,
+    startedAt: new Date(startTime).toISOString(),
     speedBuckets,
     lineStringWkt: samplesToLineStringWkt(downsampled),
     routePoints,

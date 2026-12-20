@@ -27,6 +27,12 @@ import { TripCard } from '@/components/recap/TripCard';
 import { useAuth } from '@/contexts/AuthContext';
 import { useVehicleContext } from '@/contexts/VehicleContext';
 import { fetchRecentTrips } from '@/services/trips';
+import {
+  loadTripRouteMetadata,
+  resolveRouteMetadataFromWaypoints,
+  type RouteWaypointCoord,
+} from '@/services/routeGeocoding';
+import { supabase } from '@/lib/supabase';
 import { toUserMessage } from '@/utils/toUserMessage';
 import type { Trip } from '@/types/database';
 import type { GenerateRecapCardParams } from '@/services/shareCard';
@@ -61,6 +67,58 @@ export default function RecapScreen() {
       setRefreshing(false);
     }
   }, []);
+
+  // Lazily resolve any trips recorded offline that lack start_place/end_place
+  useEffect(() => {
+    const unresolved = trips.filter(
+      (t) => (!t.start_place || !t.end_place) && t.start_latlng && t.end_latlng,
+    );
+    if (unresolved.length === 0) return;
+
+    let cancelled = false;
+    (async () => {
+      for (const t of unresolved.slice(0, 5)) {
+        const s = t.start_latlng as { lat?: number; lng?: number } | null;
+        const e = t.end_latlng as { lat?: number; lng?: number } | null;
+        if (typeof s?.lat !== 'number' || typeof s?.lng !== 'number' || typeof e?.lat !== 'number' || typeof e?.lng !== 'number') {
+          continue;
+        }
+        const waypoints: RouteWaypointCoord[] = [
+          { lat: s.lat, lng: s.lng, kind: 'start' },
+          { lat: e.lat, lng: e.lng, kind: 'end' },
+        ];
+        const meta = await resolveRouteMetadataFromWaypoints(waypoints);
+        if (cancelled) return;
+        if (meta.startPlace || meta.endPlace) {
+          setTrips((prev) =>
+            prev.map((row) =>
+              row.id === t.id
+                ? {
+                    ...row,
+                    start_place: meta.startPlace ?? row.start_place,
+                    end_place: meta.endPlace ?? row.end_place,
+                    route_chain: (meta.routeChain.length ? meta.routeChain : row.route_chain) as Trip['route_chain'],
+                  }
+                : row,
+            ),
+          );
+          supabase
+            .from('trips')
+            .update({
+              start_place: meta.startPlace,
+              end_place: meta.endPlace,
+              route_chain: meta.routeChain,
+            })
+            .eq('id', t.id)
+            .then(() => {});
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [trips]);
 
   useEffect(() => {
     let active = true;
@@ -153,24 +211,45 @@ export default function RecapScreen() {
           }
           contentContainerStyle={styles.listContent}
           showsVerticalScrollIndicator={false}
-          renderItem={({ item }) => (
-            <TripCard
-              trip={item}
-              onShare={() =>
-                setShareParams({
-                  type: 'trip',
-                  id: item.id,
-                  userHandle: handle,
-                  vehicleName: vehicleLabel,
-                  country: 'Kenya',
-                  topSpeedKmh: Number(item.top_speed),
-                  avgSpeedKmh: Number(item.avg_speed),
-                  distanceMeters: Number(item.distance_m),
-                  durationSeconds: item.duration_s,
-                })
-              }
-            />
-          )}
+          renderItem={({ item }) => {
+            const matchedVehicle = item.vehicle_id
+              ? vehicles.find((v) => v.id === item.vehicle_id)
+              : primaryVehicle;
+            const itemVehicleLabel = matchedVehicle
+              ? `${matchedVehicle.year ?? ''} ${matchedVehicle.make} ${matchedVehicle.model}`.trim()
+              : vehicleLabel;
+            const itemRouteChain = Array.isArray(item.route_chain)
+              ? (item.route_chain as unknown[]).filter((x): x is string => typeof x === 'string')
+              : [];
+
+            return (
+              <TripCard
+                trip={item}
+                vehicleLabel={itemVehicleLabel}
+                onShare={async () => {
+                  const localMeta = await loadTripRouteMetadata(item.client_id ?? item.id);
+                  setShareParams({
+                    type: 'trip',
+                    id: item.id,
+                    userHandle: handle,
+                    vehicleName: itemVehicleLabel,
+                    country: 'Kenya',
+                    topSpeedKmh: Number(item.top_speed),
+                    avgSpeedKmh: Number(item.avg_speed),
+                    distanceMeters: Number(item.distance_m),
+                    durationSeconds: item.duration_s,
+                    startedAt: item.started_at,
+                    startPlace: item.start_place ?? localMeta?.startPlace ?? null,
+                    endPlace: item.end_place ?? localMeta?.endPlace ?? null,
+                    startExactPlace: localMeta?.startExactPlace ?? null,
+                    endExactPlace: localMeta?.endExactPlace ?? null,
+                    routeChain: itemRouteChain.length ? itemRouteChain : localMeta?.routeChain,
+                    snapshotUrl: item.snapshot_url,
+                  });
+                }}
+              />
+            );
+          }}
         />
       )}
 

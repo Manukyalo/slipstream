@@ -15,10 +15,16 @@ import { LinearGradient } from 'expo-linear-gradient';
 import { Colors, FontFamily, Radius, Spacing } from '@/constants/theme';
 import { Text } from '@/components/ui/Text';
 import { Icon } from '@/components/ui/Icon';
+import {
+  buildRouteHeadline,
+  formatRunDate,
+  formatViaTowns,
+} from '@/utils/routeHeadline';
 import type { Trip } from '@/types/database';
 
 export interface TripCardProps {
   trip: Trip;
+  vehicleLabel?: string;
   onShare: () => void;
 }
 
@@ -42,12 +48,26 @@ function formatDate(isoString: string): string {
   });
 }
 
-export function TripCard({ trip, onShare }: TripCardProps) {
-  const distKm = (Number(trip.distance_m) / 1000).toFixed(2);
+export function TripCard({ trip, vehicleLabel, onShare }: TripCardProps) {
+  const distMeters = Number(trip.distance_m);
+  const distKm = (distMeters / 1000).toFixed(2);
   const topSpeed = Math.round(Number(trip.top_speed));
   const avgSpeed = Math.round(Number(trip.avg_speed));
   const pitCount = Number(trip.pit_stop_count ?? 0);
   const movingTime = trip.moving_time_s ? Number(trip.moving_time_s) : null;
+  const routeChain = Array.isArray(trip.route_chain)
+    ? (trip.route_chain as unknown[]).filter((x): x is string => typeof x === 'string')
+    : [];
+
+  const routeHeadline = buildRouteHeadline({
+    startPlace: trip.start_place,
+    endPlace: trip.end_place,
+    routeChain,
+    durationSeconds: Number(trip.duration_s),
+    distanceMeters: distMeters,
+  });
+  const viaLine = formatViaTowns(routeChain, distMeters);
+  const runDateLabel = formatRunDate(trip.started_at) || formatDate(trip.started_at);
 
   return (
     <View style={styles.card}>
@@ -66,7 +86,7 @@ export function TripCard({ trip, onShare }: TripCardProps) {
             <View style={styles.heroGlassPill}>
               <Icon name="flag" size={12} color={Colors.accent.cyan} />
               <Text style={styles.badgeText}>
-                {formatDate(trip.started_at)}
+                {runDateLabel}
               </Text>
             </View>
 
@@ -93,7 +113,7 @@ export function TripCard({ trip, onShare }: TripCardProps) {
           <View style={styles.dateWrap}>
             <Icon name="flag" size={14} color={Colors.text.tertiary} />
             <Text variant="label" color={Colors.text.primary}>
-              {formatDate(trip.started_at)}
+              {runDateLabel}
             </Text>
           </View>
 
@@ -113,8 +133,19 @@ export function TripCard({ trip, onShare }: TripCardProps) {
         </View>
       )}
 
-      {/* Body / Metrics */}
+      {/* Body / Route Headline & Metrics */}
       <View style={[styles.body, trip.snapshot_url ? styles.bodyWithHero : null]}>
+        <View style={styles.routeHeadlineBlock}>
+          <Text variant="heading" color={Colors.text.primary} numberOfLines={1}>
+            {routeHeadline}
+          </Text>
+          {(viaLine || vehicleLabel) && (
+            <Text variant="label" color={Colors.text.tertiary} numberOfLines={1}>
+              {[viaLine, vehicleLabel].filter(Boolean).join('  ·  ')}
+            </Text>
+          )}
+        </View>
+
         <View style={styles.metrics}>
           <View style={styles.metricItem}>
             <Text variant="metricL" color={Colors.text.primary} tabular style={styles.metricValue}>
@@ -260,6 +291,9 @@ const styles = StyleSheet.create({
   body: {
     padding: Spacing.card,
     gap: Spacing.gap,
+  },
+  routeHeadlineBlock: {
+    gap: 2,
   },
   bodyWithHero: {
     paddingTop: Spacing[2],

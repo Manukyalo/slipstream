@@ -49,6 +49,9 @@ export interface InsertTripPayload {
   end_latlng?: Json;
   snapshot_url?: string | null;
   route_points?: Json;
+  route_chain?: Json;
+  start_place?: string | null;
+  end_place?: string | null;
 }
 
 export async function saveTrip(payload: InsertTripPayload): Promise<void> {

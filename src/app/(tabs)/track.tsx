@@ -248,7 +248,7 @@ export default function TrackScreen() {
           <SlipstreamMap
             centerCoordinate={currentCoords ?? undefined}
             routeGeoJson={routeGeoJson}
-            followUser={isTracking && !isPitStopped}
+            followUser={isTracking}
             heading={heading}
             zoomLevel={16}
             startCoord={startCoords}
@@ -474,14 +474,22 @@ export default function TrackScreen() {
           visible={!!completedMetrics}
           metrics={completedMetrics}
           onClose={() => setCompletedMetrics(null)}
-          onShare={(_snapshotUrl) => {
+          onShare={(snapshotUrl) => {
             if (!completedMetrics) return;
             setShareParams({
               type: 'trip',
-              headline: 'SLIPSTREAM TELEMETRY RUN',
+              id: completedMetrics.tripId ?? completedMetrics.clientId,
               topSpeedKmh: completedMetrics.topSpeedKmh,
+              avgSpeedKmh: completedMetrics.avgSpeedKmh,
               distanceMeters: completedMetrics.distanceMeters,
               durationSeconds: completedMetrics.durationSeconds,
+              startedAt: completedMetrics.startedAt,
+              startPlace: completedMetrics.startPlace,
+              endPlace: completedMetrics.endPlace,
+              startExactPlace: completedMetrics.startExactPlace,
+              endExactPlace: completedMetrics.endExactPlace,
+              routeChain: completedMetrics.routeChain,
+              snapshotUrl,
               vehicleName: primaryVehicle
                 ? `${primaryVehicle.year ?? ''} ${primaryVehicle.make} ${primaryVehicle.model}`.trim()
                 : undefined,

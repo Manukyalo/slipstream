@@ -555,10 +555,13 @@ export type Database = {
           pit_stop_total_s: number
           pit_stops: Json
           route: unknown
+          route_chain: Json
           route_points: Json
           snapshot_url: string | null
           speed_samples: Json
           start_latlng: Json
+          start_place: string | null
+          end_place: string | null
           started_at: string
           top_speed: number
           user_id: string
@@ -578,10 +581,13 @@ export type Database = {
           pit_stop_total_s?: number
           pit_stops?: Json
           route?: unknown
+          route_chain?: Json
           route_points?: Json
           snapshot_url?: string | null
           speed_samples?: Json
           start_latlng?: Json
+          start_place?: string | null
+          end_place?: string | null
           started_at: string
           top_speed?: number
           user_id: string
@@ -601,10 +607,13 @@ export type Database = {
           pit_stop_total_s?: number
           pit_stops?: Json
           route?: unknown
+          route_chain?: Json
           route_points?: Json
           snapshot_url?: string | null
           speed_samples?: Json
           start_latlng?: Json
+          start_place?: string | null
+          end_place?: string | null
           started_at?: string
           top_speed?: number
           user_id?: string

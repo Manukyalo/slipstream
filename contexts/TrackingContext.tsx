@@ -35,6 +35,11 @@ import {
 } from '@/utils/speedPipeline';
 import { GForceProcessor } from '@/utils/gForce';
 import { serializeTraceToCsv, type TraceEntry } from '@/utils/traceLogger';
+import {
+  resolveRouteMetadataFromWaypoints,
+  saveTripRouteMetadata,
+  type RouteWaypointCoord,
+} from '@/services/routeGeocoding';
 import type { GpsDiagnosticsData } from '@/components/tracking/GpsDiagnosticsModal';
 import {
   type GpsSample,
@@ -207,6 +212,8 @@ export const TrackingProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     filtered: 0,
     braking: false,
   });
+  const routeWaypointsRef = useRef<RouteWaypointCoord[]>([]);
+  const lastSampledWaypointDistRef = useRef<number>(0);
 
   // Timing refs
   const mountTimeRef = useRef<number>(Date.now());
@@ -377,6 +384,15 @@ export const TrackingProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       setMovingSeconds(output.movingTimeSeconds);
       setSamples((prev) => [...prev, sample]);
       globalSamplesBuffer.push(sample);
+
+      if (output.totalDistanceMeters - lastSampledWaypointDistRef.current >= 10_000) {
+        lastSampledWaypointDistRef.current = output.totalDistanceMeters;
+        routeWaypointsRef.current.push({
+          lat: rawFix.latitude,
+          lng: rawFix.longitude,
+          kind: 'sample',
+        });
+      }
     }
   }, [phase]);
 
@@ -552,6 +568,8 @@ export const TrackingProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     pitStopsRef.current = [];
     pitStopIntervalsRef.current = [];
     accumulatedMovingMs.current = 0;
+    routeWaypointsRef.current = [];
+    lastSampledWaypointDistRef.current = 0;
 
     const tripKey = generateClientId();
     currentTripKeyRef.current = tripKey;
@@ -559,9 +577,30 @@ export const TrackingProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     const now = Date.now();
     startTimeRef.current = now;
 
-    // Check if we already have a good fix
-    if (consecutiveGoodFixes >= 1 && currentCoords) {
-      setStartCoords([currentCoords[0], currentCoords[1]]);
+    // Request a high-accuracy GPS fix on Start to lock onto current location
+    let initialCoords = currentCoords;
+    if (!initialCoords || consecutiveGoodFixes < 1) {
+      const immediateFix = await Location.getCurrentPositionAsync({
+        accuracy: Location.Accuracy.BestForNavigation,
+      }).catch(() => null);
+      if (immediateFix?.coords) {
+        initialCoords = [immediateFix.coords.longitude, immediateFix.coords.latitude];
+        setCurrentCoords(initialCoords);
+        setGpsAccuracy(immediateFix.coords.accuracy ?? null);
+        if (immediateFix.coords.heading !== null && immediateFix.coords.heading >= 0) {
+          setHeading(immediateFix.coords.heading);
+        }
+        handleIncomingLocation(immediateFix);
+      }
+    }
+
+    if (initialCoords) {
+      setStartCoords([initialCoords[0], initialCoords[1]]);
+      routeWaypointsRef.current.push({
+        lat: initialCoords[1],
+        lng: initialCoords[0],
+        kind: 'start',
+      });
       setPhase('recording');
       startMovingTimer();
     } else {
@@ -687,8 +726,37 @@ export const TrackingProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     const allPitStops = pitStopsRef.current;
     const intervals = pitStopIntervalsRef.current;
     const endLoc = lastSampleRef.current;
+    const tripKey = currentTripKeyRef.current ?? generateClientId();
 
     const metrics = computeTripMetrics(finalSamples, startTime, endTime, intervals);
+
+    // Build ordered waypoints: Start -> 10km samples / stops -> End
+    const startPt = startCoords
+      ? { lat: startCoords[1], lng: startCoords[0], kind: 'start' as const }
+      : finalSamples[0]
+      ? { lat: finalSamples[0].latitude, lng: finalSamples[0].longitude, kind: 'start' as const }
+      : null;
+
+    const stopPts: RouteWaypointCoord[] = [
+      ...allPitStops.map((p) => ({ lat: p.lat, lng: p.lng, kind: 'stop' as const })),
+      ...(metrics.detectedStops ?? []).map((s) => ({ lat: s.lat, lng: s.lng, kind: 'stop' as const })),
+    ];
+    const midPts: RouteWaypointCoord[] = [
+      ...routeWaypointsRef.current.filter((w) => w.kind === 'sample'),
+      ...stopPts,
+    ];
+    const endPt = endLoc
+      ? { lat: endLoc.latitude, lng: endLoc.longitude, kind: 'end' as const }
+      : null;
+
+    const orderedWaypoints: RouteWaypointCoord[] = [
+      ...(startPt ? [startPt] : []),
+      ...midPts,
+      ...(endPt ? [endPt] : []),
+    ];
+
+    const routeMeta = await resolveRouteMetadataFromWaypoints(orderedWaypoints);
+    await saveTripRouteMetadata(tripKey, routeMeta);
 
     if (user?.id) {
       try {
@@ -697,11 +765,14 @@ export const TrackingProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         const downsampled = douglasPeucker(filtered, 10);
 
         const payload = {
-          client_id: currentTripKeyRef.current ?? generateClientId(),
+          client_id: tripKey,
           user_id: user.id,
           vehicle_id: vehicleId,
           route: metrics.lineStringWkt,
           route_points: metrics.routePoints as unknown as import('@/types/database').Json,
+          route_chain: routeMeta.routeChain as unknown as import('@/types/database').Json,
+          start_place: routeMeta.startPlace,
+          end_place: routeMeta.endPlace,
           distance_m: metrics.distanceMeters,
           duration_s: metrics.durationSeconds,
           moving_time_s: metrics.movingTimeSeconds,
@@ -733,7 +804,12 @@ export const TrackingProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     metrics.pitStops = allPitStops;
     metrics.peakAccelG = peakGRef.current.accel;
     metrics.peakBrakeG = peakGRef.current.brake;
-    metrics.clientId = currentTripKeyRef.current ?? undefined;
+    metrics.startPlace = routeMeta.startPlace;
+    metrics.endPlace = routeMeta.endPlace;
+    metrics.startExactPlace = routeMeta.startExactPlace;
+    metrics.endExactPlace = routeMeta.endExactPlace;
+    metrics.routeChain = routeMeta.routeChain;
+    metrics.clientId = tripKey;
     metrics.vehicleId = activeVehicleIdRef.current ?? activeVehicleId ?? primaryVehicle?.id ?? null;
 
     // ── COMPLETE STATE RESET ON STOP (Requirement C) ──

@@ -26,6 +26,12 @@ export interface GenerateRecapCardParams {
   durationSeconds?: number;
   referralCode?: string;
   dateStr?: string;
+  startedAt?: string;
+  startPlace?: string | null;
+  endPlace?: string | null;
+  startExactPlace?: string | null;
+  endExactPlace?: string | null;
+  routeChain?: string[];
   hideStartEnd?: boolean;
   snapshotUrl?: string | null;
 }
@@ -134,6 +140,12 @@ export function buildStoryCardData(
     distanceKm: (params.distanceMeters ?? 0) / 1000,
     durationSeconds: params.durationSeconds ?? 0,
     dateStr: params.dateStr,
+    startedAt: params.startedAt,
+    startPlace: params.startPlace,
+    endPlace: params.endPlace,
+    startExactPlace: params.startExactPlace,
+    endExactPlace: params.endExactPlace,
+    routeChain: params.routeChain,
     referralCode: params.referralCode,
     hideStartEnd: params.hideStartEnd ?? true,
     snapshotUrl: params.snapshotUrl,

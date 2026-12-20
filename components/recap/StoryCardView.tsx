@@ -14,6 +14,13 @@ import QRCode from 'react-native-qrcode-svg';
 import { Colors, FontFamily } from '@/constants/theme';
 import { Text } from '@/components/ui/Text';
 import { Icon } from '@/components/ui/Icon';
+import {
+  buildRouteHeadline,
+  formatHeadlineDuration,
+  formatRouteChainArrows,
+  formatRunDate,
+  formatViaTowns,
+} from '@/utils/routeHeadline';
 
 export interface StoryCardData {
   type: 'trip' | 'drag' | 'sprint';
@@ -27,6 +34,12 @@ export interface StoryCardData {
   distanceKm: number;
   durationSeconds: number;
   dateStr?: string;
+  startedAt?: string;
+  startPlace?: string | null;
+  endPlace?: string | null;
+  startExactPlace?: string | null;
+  endExactPlace?: string | null;
+  routeChain?: string[];
   referralCode?: string;
   hideStartEnd?: boolean;
   snapshotUrl?: string | null;
@@ -43,15 +56,35 @@ export const StoryCardView = forwardRef<View, StoryCardViewProps>(function Story
 ) {
   const isDrag = data.type === 'drag' || data.type === 'sprint';
   const inviteUrl = `https://slipstream-app.vercel.app/i/${data.referralCode ?? 'slipstream'}`;
-  const dateFormatted = data.dateStr ?? new Date().toLocaleDateString(undefined, {
-    month: 'short',
-    day: 'numeric',
-    year: 'numeric',
-  });
+  // Never use Date.now() on the story card: always format from the run's saved startedAt
+  const dateFormatted = data.dateStr ?? formatRunDate(data.startedAt);
+  const distanceMeters = data.distanceKm * 1000;
 
-  const durationMin = Math.floor(data.durationSeconds / 60);
-  const durationSec = data.durationSeconds % 60;
-  const durationDisplay = `${durationMin}m ${durationSec}s`;
+  const effectiveStartPlace = data.hideStartEnd
+    ? data.startPlace
+    : data.startExactPlace ?? data.startPlace;
+  const effectiveEndPlace = data.hideStartEnd
+    ? data.endPlace
+    : data.endExactPlace ?? data.endPlace;
+
+  const routeHeadline = isDrag
+    ? data.headline ?? 'PRECISION SPRINT'
+    : buildRouteHeadline({
+        startPlace: effectiveStartPlace,
+        endPlace: effectiveEndPlace,
+        routeChain: data.routeChain,
+        durationSeconds: data.durationSeconds,
+        distanceMeters,
+      });
+
+  const viaLine = !isDrag && data.routeChain
+    ? formatViaTowns(data.routeChain, distanceMeters)
+    : null;
+  const chainArrows = !isDrag && data.routeChain
+    ? formatRouteChainArrows(data.routeChain)
+    : null;
+
+  const durationDisplay = formatHeadlineDuration(data.durationSeconds);
 
   return (
     <View ref={ref} style={[styles.canvas, style]} collapsable={false}>
@@ -86,9 +119,19 @@ export const StoryCardView = forwardRef<View, StoryCardViewProps>(function Story
         </View>
 
         <View style={styles.driverMeta}>
-          <Text variant="display" color={Colors.text.primary} style={styles.handleText} numberOfLines={1}>
-            {data.userHandle.startsWith('@') ? data.userHandle : `@${data.userHandle}`}
+          <Text variant="display" color={Colors.text.primary} style={styles.routeHeadlineText} numberOfLines={2}>
+            {routeHeadline}
           </Text>
+          {viaLine && (
+            <Text variant="label" color={Colors.accent.cyan} style={styles.viaText} numberOfLines={1}>
+              {viaLine}
+            </Text>
+          )}
+          {chainArrows && (
+            <Text variant="label" color={Colors.text.secondary} style={styles.chainText} numberOfLines={1}>
+              {chainArrows}
+            </Text>
+          )}
           <View style={styles.vehicleRow}>
             <Icon name="car" size={28} color={Colors.accent.cyan} />
             <Text variant="heading" color={Colors.text.secondary} style={styles.vehicleText} numberOfLines={1}>
@@ -96,7 +139,8 @@ export const StoryCardView = forwardRef<View, StoryCardViewProps>(function Story
             </Text>
           </View>
           <Text variant="label" color={Colors.text.tertiary} style={styles.countryDate}>
-            {data.country ? `${data.country}  •  ` : ''}{dateFormatted}
+            {data.userHandle.startsWith('@') ? data.userHandle : `@${data.userHandle}`}
+            {dateFormatted ? `  •  ${dateFormatted}` : ''}
           </Text>
         </View>
       </View>
@@ -313,6 +357,21 @@ const styles = StyleSheet.create({
     fontSize: 48,
     lineHeight: 52,
     fontFamily: FontFamily.spaceGroteskBold,
+  },
+  routeHeadlineText: {
+    fontSize: 44,
+    lineHeight: 52,
+    fontFamily: FontFamily.spaceGroteskBold,
+  },
+  viaText: {
+    fontSize: 22,
+    lineHeight: 28,
+    fontFamily: FontFamily.label,
+  },
+  chainText: {
+    fontSize: 20,
+    lineHeight: 26,
+    fontFamily: FontFamily.body,
   },
   vehicleRow: {
     flexDirection: 'row',
